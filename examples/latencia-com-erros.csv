@@ -1,0 +1,6 @@
+timestamp,host,latency_ms
+2026-12-01T10:00:00Z,web-01.example.com,12.4
+2026-12-01T10:01:00Z,web-02.example.com,abc
+ontem,web-03.example.com,20
+2026-12-01T10:02:00Z,web-01.example.com,-5
+2026-12-01T10:03:00Z,web-01.example.com,14.0
