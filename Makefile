@@ -25,7 +25,7 @@ localstack-up:
 	docker run -d --rm --name $(LOCALSTACK_NAME) \
 		-p 127.0.0.1:$(LOCALSTACK_PORT):4566 \
 		-e MAIN_CONTAINER_NAME=$(LOCALSTACK_NAME) \
-		-e SERVICES=s3,sqs,lambda,iam,sts,logs \
+		-e SERVICES=s3,sqs,lambda,iam,sts,logs,sns,cloudwatch \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		localstack/localstack:4.9
 	until curl -sf $(LOCALSTACK_ENDPOINT)/_localstack/health >/dev/null; do sleep 2; done
