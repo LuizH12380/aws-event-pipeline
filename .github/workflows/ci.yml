@@ -64,7 +64,7 @@ jobs:
         ports:
           - 4566:4566
         env:
-          SERVICES: s3,sqs,lambda,iam,sts,logs
+          SERVICES: s3,sqs,lambda,iam,sts,logs,sns,cloudwatch
         volumes:
           # A LocalStack executa a Lambda em containers irmãos.
           - /var/run/docker.sock:/var/run/docker.sock
