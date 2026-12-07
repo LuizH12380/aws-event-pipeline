@@ -1,6 +1,12 @@
 # aws-event-pipeline
 
 [![CI](https://github.com/LuizH12380/aws-event-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/LuizH12380/aws-event-pipeline/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LuizH12380/aws-event-pipeline)](https://github.com/LuizH12380/aws-event-pipeline/releases)
+[![Licença: MIT](https://img.shields.io/github/license/LuizH12380/aws-event-pipeline)](LICENSE)
+![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)
+![Terraform 1.17](https://img.shields.io/badge/terraform-1.17-844FBA?logo=terraform&logoColor=white)
+![LocalStack 4.9](https://img.shields.io/badge/LocalStack-4.9-1D2B4F)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 Pipeline **orientado a eventos** na AWS: um CSV de medições de latência enviado
 a um bucket S3 vira, de forma assíncrona, um **resumo JSON por host** em outro
@@ -11,12 +17,30 @@ real é usada.
 
 > Todos os dados são fictícios (`*.example.com`, `192.0.2.0/24`).
 
+## Destaques
+
+- **Fluxo assíncrono completo** S3 → SQS → Lambda → S3, com retentativas,
+  **DLQ**, *partial batch response* e processamento **idempotente** por ETag.
+- **DLQ observável e operável:** alarme CloudWatch → **SNS** (e-mail opcional)
+  quando chega qualquer mensagem, e **redrive** por CLI (`StartMessageMoveTask`
+  ou manual) com `--dry-run`.
+- **Logs JSON com `correlation_id`**: o mesmo id do upload acompanha cada
+  retentativa e o redrive.
+- **Testado de verdade:** unitários com dublês, `terraform test` com
+  `mock_provider` e **integração ponta a ponta na LocalStack** no CI
+  (inclusive alarme disparando e notificação chegando no SNS).
+- **Pronto para conta real**, mas nunca aplicado numa: IAM de menor privilégio
+  verificado em teste, tags padrão e estimativa de custo.
+- Decisões registradas em **6 ADRs** e especificação viva com **OpenSpec**.
+
 ## Por que existe
 
 Projeto de portfólio para praticar:
 
 - **Arquitetura orientada a eventos** (S3 → SQS → Lambda → S3) e desacoplamento por fila.
-- **Retentativas, DLQ e redrive** configurados na infraestrutura.
+- **Retentativas, DLQ e redrive** configurados na infraestrutura, com
+  **alarme** e **procedimento de redrive** testados.
+- **Observabilidade**: logs estruturados com correlation id.
 - **Idempotência** com entrega "pelo menos uma vez".
 - **Partial batch response** para não reprocessar mensagens boas.
 - **TDD** (unitários com dublês, integração real na LocalStack), **IaC** com
@@ -34,6 +58,10 @@ flowchart LR
     L -- "linhas ou cabeçalho inválidos" --> E[(S3 saída<br/>errors/*.json)]
     L -. "falha inesperada<br/>(batchItemFailures)" .-> Q
     Q -- "após 3 recebimentos<br/>(redrive policy)" --> DLQ[[SQS DLQ<br/>retém 14 dias]]
+    DLQ -. "ApproximateNumberOfMessagesVisible > 0" .-> A[/Alarme CloudWatch/]
+    A -- "ALARM / OK" --> T>SNS alertas]
+    T -. "opcional (alarm_email)" .-> M([e-mail])
+    DLQ -- "redrive (CLI)<br/>depois de corrigida a causa" --> Q
 ```
 
 | Situação | Resultado | Retentativa? |
@@ -41,7 +69,7 @@ flowchart LR
 | CSV válido | `summaries/<nome>.json` | não |
 | Algumas linhas inválidas | `summaries/<nome>.json` (só válidas) + `errors/<nome>.json` | não |
 | Cabeçalho inválido / não UTF-8 | só `errors/<nome>.json` | não (erro de dados) |
-| Mensagem malformada, objeto ausente, erro do S3 | mensagem volta à fila | sim, depois **DLQ** |
+| Mensagem malformada, objeto ausente, erro do S3 | mensagem volta à fila | sim, depois **DLQ** + alarme |
 | Mesmo objeto (mesmo ETag) entregue de novo | nada é regravado | — (idempotente) |
 
 Formato de entrada (cabeçalho exato):
@@ -71,12 +99,14 @@ make tf-test            # terraform test com mock_provider (sem AWS)
 
 make localstack-up      # sobe localstack/localstack:4.9 em 127.0.0.1:4566
 make integration        # terraform apply na LocalStack + testes ponta a ponta
+make redrive REDRIVE_ARGS=--dry-run   # quantas mensagens há na DLQ
 make localstack-down
 ```
 
 Use outra porta com `make localstack-up integration LOCALSTACK_PORT=4573`.
 Os testes de integração fazem `terraform apply` sozinhos; com a stack já aplicada,
-use `SKIP_TERRAFORM_APPLY=1`. Cada espera tem timeout (120 s para resultados no S3, 180 s para a DLQ).
+use `SKIP_TERRAFORM_APPLY=1`. Cada espera tem timeout (120 s para resultados no S3, 180 s para a DLQ, 300 s
+para o alarme).
 
 ### Exemplo de uso real
 
@@ -106,13 +136,66 @@ erros: {
 }
 ```
 
+## Operar a DLQ: alarme, investigação e redrive
+
+Procedimento (ADR [0006](docs/adr/0006-alarme-e-redrive-da-dlq.md)): **alarme →
+investigar pelos logs → corrigir a causa → `--dry-run` → redrive**. A saída
+abaixo foi copiada de uma execução na LocalStack (porta 4573): uma notificação
+apontava para um objeto que ainda não existia.
+
+**1. O alarme dispara** (`aws-event-pipeline-local-dlq-not-empty`: `ALARM`,
+motivo `Threshold Crossed`) e o SNS publica a notificação. Na conta real,
+defina `-var alarm_email=voce@example.com` para recebê-la por e-mail.
+
+**2. Os logs mostram a causa**, todas as tentativas com o mesmo
+`correlation_id` (o `x-amz-request-id` do evento S3):
+
+```json
+{"timestamp": "2026-12-07T18:09:09.300Z", "level": "INFO", "logger": "event_pipeline.handler", "message": "received", "correlation_id": "DEMO0002", "aws_request_id": "0b934781-c3aa-488b-86b6-914843ccaa45", "messageId": "07feebd1-7e52-4144-be1e-b445aad04f35"}
+{"timestamp": "2026-12-07T18:09:09.310Z", "level": "ERROR", "logger": "event_pipeline.handler", "message": "failed", "correlation_id": "DEMO0002", "aws_request_id": "0b934781-c3aa-488b-86b6-914843ccaa45", "messageId": "07feebd1-7e52-4144-be1e-b445aad04f35", "error": "NoSuchKey('An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist.')", "exception": "botocore.errorfactory.NoSuchKey: ..."}
+{"timestamp": "2026-12-07T18:09:20.383Z", "level": "INFO", "logger": "event_pipeline.handler", "message": "received", "correlation_id": "DEMO0002", "aws_request_id": "aa7b800e-cc70-4c3a-80a8-c28098942fc7", "messageId": "07feebd1-7e52-4144-be1e-b445aad04f35"}
+```
+
+**3. Corrigida a causa** (o objeto foi restaurado), simule e faça o redrive:
+
+```console
+$ make -s redrive LOCALSTACK_PORT=4573 REDRIVE_ARGS=--dry-run
+{"timestamp": "2026-12-07T18:09:49.774Z", "level": "INFO", "logger": "event_pipeline.redrive", "message": "redrive_started", "correlation_id": "redrive-9a874ec7d053", "aws_request_id": null, "strategy": "move-task", "dry_run": true, "found": 1}
+{"strategy": "move-task", "dry_run": true, "found": 1, "moved": 0, "failed": 0, "task_handle": null}
+
+$ make -s redrive LOCALSTACK_PORT=4573
+{"timestamp": "2026-12-07T18:09:52.424Z", "level": "INFO", "logger": "event_pipeline.redrive", "message": "redrive_started", "correlation_id": "redrive-067c080bf883", "aws_request_id": null, "strategy": "move-task", "dry_run": false, "found": 1}
+{"timestamp": "2026-12-07T18:09:52.433Z", "level": "INFO", "logger": "event_pipeline.redrive", "message": "move_task_started", "correlation_id": "redrive-067c080bf883", "aws_request_id": null, "source": "arn:aws:sqs:us-east-1:000000000000:aws-event-pipeline-local-events-dlq", "destination": "arn:aws:sqs:us-east-1:000000000000:aws-event-pipeline-local-events"}
+{"timestamp": "2026-12-07T18:09:52.437Z", "level": "INFO", "logger": "event_pipeline.redrive", "message": "move_task_completed", "correlation_id": "redrive-067c080bf883", "aws_request_id": null, "moved": 1}
+{"strategy": "move-task", "dry_run": false, "found": 1, "moved": 1, "failed": 0, "task_handle": "eyJ0YXNrSWQiOiJjMWVl..."}
+```
+
+Em seguida a Lambda processou a mensagem e gravou o resumo
+(`"rows_total": 6`, `"rows_valid": 6`, `"rows_invalid": 0`).
+
+Opções do CLI (`PYTHONPATH=src uv run python -m event_pipeline.redrive --help`):
+
+| Opção | Efeito |
+|---|---|
+| `--dlq-url`, `--queue-url` | filas de origem e destino (`terraform output`) |
+| `--strategy move-task` | padrão: `StartMessageMoveTask`, executada pela própria SQS |
+| `--strategy manual` | receber → reenviar (corpo e atributos) → apagar só o reenviado |
+| `--max N` | limita a quantidade (só `manual`) |
+| `--dry-run` | só conta, não move nada |
+| `--endpoint` | LocalStack (padrão: `$LOCALSTACK_ENDPOINT`); sem ele, usa a cadeia padrão de credenciais da AWS |
+
+Saída: logs JSON em *stderr* e o resultado em JSON em *stdout*; código de saída
+1 se a tarefa falhar ou alguma mensagem não puder ser reenviada. Na conta real,
+anexe ao operador a política `redrive_operator_policy_arn` (só as ações de SQS
+necessárias, nas duas filas).
+
 ## Testes
 
 | Camada | Onde | Como |
 |---|---|---|
-| Unitários (TDD) | `tests/unit/` | parser, regras, resumo e handler com dublê em memória do S3 (`fakes.py`) |
-| Infraestrutura | `infra/tests/` | `terraform test` com `mock_provider`: redrive, batch, filtros da notificação, IAM sem curingas, tags |
-| Integração | `tests/integration/` | `pytest -m integration`: `terraform apply` na LocalStack, upload, espera com timeout (resumo, erros, DLQ) |
+| Unitários (TDD) | `tests/unit/` | parser, regras, resumo, handler, logs JSON e redrive com dublês em memória de S3 e SQS (75 testes) |
+| Infraestrutura | `infra/tests/` | `terraform test` com `mock_provider`: redrive, batch, filtros da notificação, IAM sem curingas, tags, alarme, SNS e e-mail opcional (13 *runs*) |
+| Integração | `tests/integration/` | `pytest -m integration` na LocalStack: resumo, erros, DLQ, alarme → SNS, redrive nas duas estratégias e logs com correlation id (8 testes) |
 
 O CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) tem dois jobs:
 **unit** (ruff, pytest, terraform fmt/validate/test, `openspec validate --all --strict`)
@@ -126,11 +209,14 @@ e **integration** (LocalStack 4.9 como *service container*).
 │   ├── parser.py            # CSV -> linhas numeradas (valida cabeçalho)
 │   ├── rules.py             # validação de cada linha
 │   ├── summary.py           # estatísticas por host (determinísticas)
-│   └── handler.py           # lote SQS, idempotência, partial batch response
+│   ├── handler.py           # lote SQS, idempotência, partial batch response
+│   ├── jsonlog.py           # logs JSON com correlation id
+│   └── redrive.py           # redrive da DLQ (CLI: python -m event_pipeline.redrive)
 ├── tests/
 │   ├── unit/                # pytest + dublês, sem rede
 │   └── integration/         # ponta a ponta na LocalStack (-m integration)
 ├── infra/                   # Terraform (S3, SQS+DLQ, Lambda, IAM, logs)
+│   ├── observability.tf     # alarme da DLQ, SNS, IAM de operador
 │   ├── localstack.tfvars    # liga o modo LocalStack
 │   └── tests/               # terraform test com mock_provider
 ├── examples/                # CSVs fictícios
@@ -143,7 +229,7 @@ e **integration** (LocalStack 4.9 como *service container*).
 
 - ADRs em [`docs/adr/`](docs/adr/README.md): stack, LocalStack vs conta real,
   **por que SQS entre S3 e Lambda**, **idempotência**, **tamanho de batch e
-  partial batch response**.
+  partial batch response**, **alarme e redrive da DLQ**.
 - Especificação viva em [`openspec/specs/`](openspec/specs/) e histórico de
   mudanças em [`openspec/changes/`](openspec/changes/).
 
@@ -154,8 +240,8 @@ e **integration** (LocalStack 4.9 como *service container*).
 
 **Pré-requisitos**
 
-- Conta AWS com um usuário/role com permissão para criar S3, SQS, Lambda, IAM e
-  CloudWatch Logs (de preferência via IAM Identity Center/SSO, nunca com chaves
+- Conta AWS com um usuário/role com permissão para criar S3, SQS, Lambda, IAM,
+  SNS, CloudWatch (alarmes) e CloudWatch Logs (de preferência via IAM Identity Center/SSO, nunca com chaves
   do usuário root).
 - Credenciais configuradas na cadeia padrão (`aws configure sso`, variáveis
   `AWS_PROFILE` etc.).
@@ -168,7 +254,7 @@ e **integration** (LocalStack 4.9 como *service container*).
 cd infra
 terraform init
 terraform plan -var env=dev          # sem localstack.tfvars => use_localstack=false
-terraform apply -var env=dev
+terraform apply -var env=dev -var alarm_email=voce@example.com   # e-mail é opcional; confirme a assinatura
 # ... teste com: aws s3 cp ../examples/latencia-valida.csv s3://<input_bucket>/incoming/
 terraform destroy -var env=dev       # esvazie os buckets antes ou use -var force_destroy=true
 ```
@@ -182,20 +268,29 @@ custo esperado é **praticamente zero**: Lambda (1 milhão de requisições e
 400 mil GB-s grátis/mês, nível sempre gratuito), SQS (1 milhão de requisições
 grátis/mês, sempre gratuito; o *long polling* do event source mapping fica bem
 abaixo disso), S3 (5 GB por 12 meses em contas novas; depois, centavos) e
-CloudWatch Logs (5 GB de ingestão grátis/mês). Valores de referência; confira a
-página de preços da sua região.
+CloudWatch Logs (5 GB de ingestão grátis/mês), 1 alarme CloudWatch (10 alarmes
+grátis/mês; depois US$ 0,10 por alarme) e SNS (1.000 e-mails grátis/mês).
+Valores de referência; confira a página de preços da sua região.
 
 ## Limitações conhecidas
 
 - A LocalStack Community não aplica políticas IAM; o menor privilégio é
   verificado por `terraform test`, não em execução.
 - O CSV é lido inteiro em memória (adequado a arquivos pequenos).
-- Não há reprocessamento automático da DLQ (o redrive é manual).
+- O redrive é manual de propósito (ADR 0006): só depois de corrigida a causa.
+- LocalStack 4.9: falha ao descrever alarmes **com tags** (o Terraform fica
+  esperando), então no modo LocalStack o alarme não recebe as tags padrão; na
+  conta real recebe. A volta para OK aparece no histórico do alarme na
+  LocalStack, mas o teste de integração verifica só a ida para ALARM e a
+  notificação no SNS. A assinatura de e-mail é verificada só por
+  `terraform test`.
 
 ## Roadmap
 
-- [ ] Alarme CloudWatch para mensagens na DLQ (com SNS).
-- [ ] Redrive da DLQ via script (`StartMessageMoveTask`).
+- [x] Alarme CloudWatch para mensagens na DLQ (com SNS) — v0.2.0.
+- [x] Redrive da DLQ via CLI (`StartMessageMoveTask` ou manual) — v0.2.0.
+- [x] Logs JSON com correlation id — v0.2.0.
+- [ ] Métricas customizadas (EMF) de linhas válidas/inválidas e dashboard.
 - [ ] Processamento em *streaming* para arquivos grandes.
 - [ ] Particionar resumos por data (`summaries/aaaa/mm/dd/`) e consultar com Athena.
 
