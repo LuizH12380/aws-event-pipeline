@@ -34,7 +34,7 @@ from botocore.exceptions import ClientError
 from event_pipeline import jsonlog
 from event_pipeline.handler import correlation_id_for
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("event_pipeline.redrive")  # nome fixo também com -m
 logger.setLevel(logging.INFO)
 
 STRATEGIES = ("move-task", "manual")
