@@ -83,12 +83,13 @@ def log_event(
     )
 
 
-def configure(logger: logging.Logger | None = None, level: int = logging.INFO) -> None:
+def configure(logger: logging.Logger | None = None) -> None:
     """Põe o ``JsonFormatter`` nos handlers do logger (raiz por padrão).
 
     O runtime da Lambda já instala um handler no logger raiz; aqui só trocamos o
     formatter. Sem handlers (execução local), cria um ``StreamHandler``.
-    Chamar mais de uma vez não duplica nada.
+    Chamar mais de uma vez não duplica nada. O nível do logger não é alterado:
+    os loggers do pacote já emitem INFO, e bibliotecas (botocore) seguem caladas.
     """
     target = logger if logger is not None else logging.getLogger()
     if not target.handlers:
@@ -96,4 +97,3 @@ def configure(logger: logging.Logger | None = None, level: int = logging.INFO) -
     for existing in target.handlers:
         if not isinstance(existing.formatter, JsonFormatter):
             existing.setFormatter(JsonFormatter())
-    target.setLevel(level)
