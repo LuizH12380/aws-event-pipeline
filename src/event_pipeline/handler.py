@@ -1,0 +1,167 @@
+"""Handler da Lambda: consome lotes SQS com notificações S3 e grava resumos.
+
+Erros de dados (cabeçalho, linhas, encoding) viram relatório em ``errors/`` e a
+mensagem é concluída. Falhas inesperadas (mensagem malformada, objeto ausente,
+erro do S3) entram em ``batchItemFailures`` para retentativa e, por fim, DLQ.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any
+from urllib.parse import unquote_plus
+
+import boto3
+from botocore.exceptions import ClientError
+
+from event_pipeline.parser import HeaderError, parse_csv
+from event_pipeline.rules import Measurement, RowError, validate_row
+from event_pipeline.summary import summarize
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+INPUT_PREFIX = "incoming/"
+SUMMARY_PREFIX = "summaries"
+ERRORS_PREFIX = "errors"
+ETAG_METADATA = "source-etag"
+
+
+class MalformedMessageError(ValueError):
+    """O corpo da mensagem não é uma notificação S3 válida."""
+
+
+def _log(event: str, **fields: Any) -> None:
+    logger.info(json.dumps({"event": event, **fields}, ensure_ascii=False))
+
+
+def output_key(prefix: str, key: str) -> str:
+    """``incoming/a/b.csv`` -> ``<prefix>/a/b.json`` (determinística)."""
+    name = key.removeprefix(INPUT_PREFIX)
+    name = re.sub(r"\.csv$", "", name, flags=re.IGNORECASE)
+    return f"{prefix}/{name}.json"
+
+
+def _put_json(s3: Any, bucket: str, key: str, payload: dict, metadata: dict | None = None) -> None:
+    body = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode()
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=body,
+        ContentType="application/json",
+        Metadata=metadata or {},
+    )
+
+
+def _already_processed(s3: Any, bucket: str, key: str, etag: str) -> bool:
+    try:
+        head = s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            return False
+        raise
+    return head.get("Metadata", {}).get(ETAG_METADATA) == etag
+
+
+def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str) -> str:
+    """Processa um CSV. Retorna ``skipped``, ``rejected`` ou ``summarized``."""
+    summary_key = output_key(SUMMARY_PREFIX, key)
+    errors_key = output_key(ERRORS_PREFIX, key)
+
+    if etag and _already_processed(s3, output_bucket, summary_key, etag):
+        _log("skipped", bucket=bucket, key=key, etag=etag, reason="ja processado")
+        return "skipped"
+
+    obj = s3.get_object(Bucket=bucket, Key=key)
+    etag = etag or obj.get("ETag", "").strip('"')
+    source = {"bucket": bucket, "key": key, "etag": etag}
+    raw = obj["Body"].read()
+
+    try:
+        rows = parse_csv(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        header_error = "arquivo nao esta em UTF-8"
+        rows = None
+    except HeaderError as exc:
+        header_error = str(exc)
+        rows = None
+
+    if rows is None:
+        report = {"source": source, "header_error": header_error, "errors": []}
+        _put_json(s3, output_bucket, errors_key, report)
+        _log("rejected", **source, reason=header_error)
+        return "rejected"
+
+    results = [validate_row(row) for row in rows]
+    valid = [r for r in results if isinstance(r, Measurement)]
+    invalid = [r for r in results if isinstance(r, RowError)]
+
+    if invalid:
+        report = {
+            "source": source,
+            "header_error": None,
+            "errors": [{"line": e.line, "raw": e.raw, "reason": e.reason} for e in invalid],
+        }
+        _put_json(s3, output_bucket, errors_key, report)
+    else:
+        s3.delete_object(Bucket=output_bucket, Key=errors_key)
+
+    summary = {"source": source, **summarize(valid, rows_invalid=len(invalid))}
+    # O resumo é gravado por último: ele é o marcador de "concluído" da idempotência.
+    _put_json(s3, output_bucket, summary_key, summary, metadata={ETAG_METADATA: etag})
+    _log("summarized", **source, rows_valid=len(valid), rows_invalid=len(invalid))
+    return "summarized"
+
+
+def _s3_records(body: str) -> list[dict]:
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise MalformedMessageError("corpo da mensagem nao e JSON") from exc
+    if not isinstance(payload, dict):
+        raise MalformedMessageError("corpo da mensagem nao e um objeto JSON")
+    if payload.get("Event") == "s3:TestEvent":
+        return []
+    records = payload.get("Records")
+    if not isinstance(records, list) or not records:
+        raise MalformedMessageError("mensagem sem Records")
+    return records
+
+
+def process_message(body: str, s3: Any, output_bucket: str) -> list[str]:
+    outcomes = []
+    for record in _s3_records(body):
+        try:
+            bucket = record["s3"]["bucket"]["name"]
+            key = unquote_plus(record["s3"]["object"]["key"])
+        except (KeyError, TypeError) as exc:
+            raise MalformedMessageError(f"registro S3 incompleto: {exc!r}") from exc
+        etag = record["s3"]["object"].get("eTag", "")
+        outcomes.append(process_object(s3, bucket, key, etag, output_bucket))
+    return outcomes
+
+
+def handle_batch(event: dict, s3: Any, output_bucket: str) -> dict:
+    """Processa cada mensagem isoladamente e devolve *partial batch response*."""
+    failures = []
+    for message in event.get("Records", []):
+        message_id = message.get("messageId")
+        try:
+            process_message(message.get("body", ""), s3, output_bucket)
+        except Exception as exc:  # noqa: BLE001 - qualquer falha deve ir para retentativa
+            logger.exception(
+                json.dumps({"event": "failed", "messageId": message_id, "error": repr(exc)})
+            )
+            failures.append({"itemIdentifier": message_id})
+    return {"batchItemFailures": failures}
+
+
+def _s3_client() -> Any:
+    return boto3.client("s3")
+
+
+def lambda_handler(event: dict, context: Any) -> dict:
+    return handle_batch(event, s3=_s3_client(), output_bucket=os.environ["OUTPUT_BUCKET"])

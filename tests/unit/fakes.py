@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,8 +39,6 @@ class FakeS3:
         return self.objects[(bucket, key)].etag
 
     def json(self, bucket: str, key: str) -> Any:
-        import json
-
         return json.loads(self.objects[(bucket, key)].body)
 
     # API boto3
