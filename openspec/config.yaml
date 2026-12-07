@@ -1,0 +1,43 @@
+schema: spec-driven
+
+context: |
+  Language: Portuguese
+  All artifacts must be written in Portuguese.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Projeto: pipeline orientado a eventos na AWS (S3 -> SQS com DLQ -> Lambda -> S3).
+  Stack: Python 3.12 (runtime da Lambda, boto3), uv, pytest, ruff; Terraform 1.17
+  (provider hashicorp/aws ~> 6.0 e hashicorp/archive); LocalStack fixada em
+  localstack/localstack:4.9 para desenvolvimento e CI (nenhuma conta AWS real).
+  Convencoes:
+    - TDD: teste primeiro; unitarios sem rede (dubles em memoria), integracao
+      marcada com pytest -m integration e executada contra a LocalStack.
+    - Codigo da Lambda em src/event_pipeline (parser, rules, summary, handler),
+      com logica pura separada do I/O (S3 injetado no handler).
+    - Infra em infra/ com variavel use_localstack; IAM de menor privilegio e
+      tags padrao (project, env, managed-by=terraform) em todos os recursos.
+    - Decisoes de arquitetura registradas em docs/adr (MADR curto, pt-BR).
+    - Commits em portugues no estilo Conventional Commits.
+    - Somente dados ficticios (hosts *.example.com, IPs 192.0.2.0/24).
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
