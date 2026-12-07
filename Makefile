@@ -4,7 +4,7 @@ LOCALSTACK_PORT ?= 4566
 export LOCALSTACK_ENDPOINT ?= http://localhost:$(LOCALSTACK_PORT)
 export TF_VAR_localstack_endpoint = $(LOCALSTACK_ENDPOINT)
 
-.PHONY: install lint test tf-test localstack-up apply integration localstack-down
+.PHONY: install lint test tf-test localstack-up apply integration redrive localstack-down
 
 install:
 	uv sync
@@ -36,6 +36,15 @@ apply:
 
 integration:
 	uv run pytest -m integration -v
+
+# Redrive da DLQ (ADR 0006). Ex.: make redrive REDRIVE_ARGS=--dry-run
+#                               make redrive REDRIVE_ARGS="--strategy manual --max 5"
+REDRIVE_ARGS ?=
+redrive:
+	PYTHONPATH=src uv run python -m event_pipeline.redrive \
+		--dlq-url "$$(terraform -chdir=infra output -raw dlq_url)" \
+		--queue-url "$$(terraform -chdir=infra output -raw queue_url)" \
+		$(REDRIVE_ARGS)
 
 localstack-down:
 	docker stop $(LOCALSTACK_NAME)
