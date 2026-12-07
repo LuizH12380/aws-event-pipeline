@@ -17,6 +17,7 @@ from urllib.parse import unquote_plus
 import boto3
 from botocore.exceptions import ClientError
 
+from event_pipeline import jsonlog
 from event_pipeline.parser import HeaderError, parse_csv
 from event_pipeline.rules import Measurement, RowError, validate_row
 from event_pipeline.summary import summarize
@@ -35,7 +36,27 @@ class MalformedMessageError(ValueError):
 
 
 def _log(event: str, **fields: Any) -> None:
-    logger.info(json.dumps({"event": event, **fields}, ensure_ascii=False))
+    jsonlog.log_event(logger, event, **fields)
+
+
+def correlation_id_for(message: dict) -> str | None:
+    """Id que acompanha a mensagem em retentativas e no redrive.
+
+    Prioridade: atributo ``correlation_id`` da mensagem (propagado por um
+    produtor), ``x-amz-request-id`` do evento S3 (liga o upload ao
+    processamento) e, por fim, o ``messageId`` da SQS.
+    """
+    attribute = (message.get("messageAttributes") or {}).get("correlation_id") or {}
+    if attribute.get("stringValue"):
+        return attribute["stringValue"]
+    try:
+        records = json.loads(message.get("body", ""))["Records"]
+        request_id = records[0]["responseElements"]["x-amz-request-id"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        request_id = None
+    if isinstance(request_id, str) and request_id:
+        return request_id
+    return message.get("messageId")
 
 
 def output_key(prefix: str, key: str) -> str:
@@ -149,13 +170,20 @@ def handle_batch(event: dict, s3: Any, output_bucket: str) -> dict:
     failures = []
     for message in event.get("Records", []):
         message_id = message.get("messageId")
-        try:
-            process_message(message.get("body", ""), s3, output_bucket)
-        except Exception as exc:  # noqa: BLE001 - qualquer falha deve ir para retentativa
-            logger.exception(
-                json.dumps({"event": "failed", "messageId": message_id, "error": repr(exc)})
-            )
-            failures.append({"itemIdentifier": message_id})
+        with jsonlog.correlation_scope(correlation_id_for(message)):
+            _log("received", messageId=message_id)
+            try:
+                process_message(message.get("body", ""), s3, output_bucket)
+            except Exception as exc:  # noqa: BLE001 - qualquer falha deve ir para retentativa
+                jsonlog.log_event(
+                    logger,
+                    "failed",
+                    level=logging.ERROR,
+                    exc_info=True,
+                    messageId=message_id,
+                    error=repr(exc),
+                )
+                failures.append({"itemIdentifier": message_id})
     return {"batchItemFailures": failures}
 
 
@@ -164,4 +192,6 @@ def _s3_client() -> Any:
 
 
 def lambda_handler(event: dict, context: Any) -> dict:
-    return handle_batch(event, s3=_s3_client(), output_bucket=os.environ["OUTPUT_BUCKET"])
+    jsonlog.configure()
+    with jsonlog.request_scope(getattr(context, "aws_request_id", None)):
+        return handle_batch(event, s3=_s3_client(), output_bucket=os.environ["OUTPUT_BUCKET"])
