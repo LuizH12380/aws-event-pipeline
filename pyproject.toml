@@ -1,6 +1,6 @@
 [project]
 name = "aws-event-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pipeline orientado a eventos S3 -> SQS (DLQ) -> Lambda -> S3 com Terraform e LocalStack"
 readme = "README.md"
 license = "MIT"
