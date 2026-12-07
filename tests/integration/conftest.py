@@ -72,6 +72,21 @@ def sqs() -> Any:
     return _client("sqs")
 
 
+@pytest.fixture(scope="session")
+def sns() -> Any:
+    return _client("sns")
+
+
+@pytest.fixture(scope="session")
+def cloudwatch() -> Any:
+    return _client("cloudwatch")
+
+
+@pytest.fixture(scope="session")
+def logs() -> Any:
+    return _client("logs")
+
+
 def wait_until(check: Callable[[], Any], timeout: float, what: str, interval: float = 2.0) -> Any:
     """Repete ``check`` até devolver algo verdadeiro ou estourar o timeout."""
     deadline = time.monotonic() + timeout
