@@ -57,6 +57,10 @@ mock_provider "aws" {
   }
 }
 
+mock_provider "aws" {
+  alias = "alarms"
+}
+
 run "fila_tem_redrive_para_dlq_e_visibilidade_6x" {
   command = apply
 

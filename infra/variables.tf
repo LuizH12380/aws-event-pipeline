@@ -85,3 +85,14 @@ variable "log_retention_days" {
   type        = number
   default     = 14
 }
+
+variable "alarm_email" {
+  description = "E-mail que recebe os alertas da DLQ. Vazio (padrão) = nenhuma assinatura."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.alarm_email == "" || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alarm_email))
+    error_message = "alarm_email deve ser vazio ou um endereço de e-mail válido."
+  }
+}

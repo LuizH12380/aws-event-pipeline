@@ -22,3 +22,18 @@ output "function_name" {
   description = "Nome da Lambda processadora."
   value       = aws_lambda_function.processor.function_name
 }
+
+output "alerts_topic_arn" {
+  description = "Tópico SNS dos alertas da DLQ."
+  value       = aws_sns_topic.alerts.arn
+}
+
+output "dlq_alarm_name" {
+  description = "Alarme CloudWatch de mensagens na DLQ."
+  value       = aws_cloudwatch_metric_alarm.dlq_not_empty.alarm_name
+}
+
+output "redrive_operator_policy_arn" {
+  description = "Política IAM com as permissões mínimas para o redrive."
+  value       = aws_iam_policy.redrive_operator.arn
+}
