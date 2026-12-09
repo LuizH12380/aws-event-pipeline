@@ -1,5 +1,8 @@
 """Envia um CSV ao bucket de entrada e imprime o resumo (e o relatório de erros).
 
+O resumo fica em ``summaries/aaaa/mm/dd/<nome>.json`` (data UTC do evento S3,
+ADR 0008); o relatório de erros, em ``errors/<nome>.json``.
+
 Uso (LocalStack em http://localhost:4566, stack já aplicada):
 
     uv run python scripts/enviar_csv.py examples/latencia-com-erros.csv
@@ -14,6 +17,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import boto3
@@ -36,6 +40,17 @@ def read_json(s3, bucket: str, key: str) -> dict | None:
         return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     except ClientError:
         return None
+
+
+def read_summary(s3, bucket: str, name: str) -> tuple[str, dict] | tuple[None, None]:
+    """Procura o resumo na partição de hoje e de ontem (UTC)."""
+    now = datetime.now(UTC)
+    for day in (now, now - timedelta(days=1)):
+        key = f"summaries/{day:%Y/%m/%d}/{name}.json"
+        summary = read_json(s3, bucket, key)
+        if summary:
+            return key, summary
+    return None, None
 
 
 def main() -> None:
@@ -61,7 +76,7 @@ def main() -> None:
 
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
-        summary = read_json(s3, output_bucket, f"summaries/{name}.json")
+        summary_key, summary = read_summary(s3, output_bucket, name)
         errors = read_json(s3, output_bucket, f"errors/{name}.json")
         if summary or (errors and errors.get("header_error")):
             break
@@ -69,7 +84,9 @@ def main() -> None:
     else:
         raise SystemExit(f"timeout de {args.timeout:.0f}s esperando o resultado")
 
-    print("resumo:", json.dumps(summary, indent=2, ensure_ascii=False))
+    if summary:
+        print(f"resumo (s3://{output_bucket}/{summary_key}):")
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
     if errors:
         print("erros:", json.dumps(errors, indent=2, ensure_ascii=False))
 
