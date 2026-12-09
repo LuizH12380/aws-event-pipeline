@@ -1,5 +1,8 @@
 """Handler da Lambda: consome lotes SQS com notificações S3 e grava resumos.
 
+Resumos vão para ``summaries/aaaa/mm/dd/`` (data do evento S3, ADR 0008) e
+cada arquivo concluído emite uma métrica EMF (ADR 0007).
+
 Erros de dados (cabeçalho, linhas, encoding) viram relatório em ``errors/`` e a
 mensagem é concluída. Falhas inesperadas (mensagem malformada, objeto ausente,
 erro do S3) entram em ``batchItemFailures`` para retentativa e, por fim, DLQ.
@@ -12,6 +15,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote_plus
 
@@ -35,6 +39,16 @@ ETAG_METADATA = "source-etag"
 
 class MalformedMessageError(ValueError):
     """O corpo da mensagem não é uma notificação S3 válida."""
+
+
+@dataclass(frozen=True)
+class S3Object:
+    """Objeto citado num registro da notificação S3."""
+
+    bucket: str
+    key: str
+    etag: str = ""
+    event_time: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +91,29 @@ def output_key(prefix: str, key: str) -> str:
     return f"{prefix}/{name}.json"
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def summary_key(key: str, event_time: str | None) -> str:
+    """``incoming/a/b.csv`` -> ``summaries/aaaa/mm/dd/a/b.json`` (ADR 0008).
+
+    A data é a do ``eventTime`` da notificação S3, em UTC, para que retentativas
+    e redrive caiam na mesma partição. Sem ``eventTime``, usa a data atual (UTC).
+    """
+    if event_time is None:
+        moment = _utcnow()
+    else:
+        try:
+            moment = datetime.fromisoformat(event_time)
+        except (TypeError, ValueError) as exc:
+            raise MalformedMessageError(f"eventTime invalido: {event_time!r}") from exc
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+    partition = moment.astimezone(UTC).strftime("%Y/%m/%d")
+    return output_key(f"{SUMMARY_PREFIX}/{partition}", key)
+
+
 def _put_json(s3: Any, bucket: str, key: str, payload: dict, metadata: dict | None = None) -> None:
     body = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode()
     s3.put_object(
@@ -98,12 +135,13 @@ def _already_processed(s3: Any, bucket: str, key: str, etag: str) -> bool:
     return head.get("Metadata", {}).get(ETAG_METADATA) == etag
 
 
-def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str) -> FileResult:
+def process_object(s3: Any, target: S3Object, output_bucket: str) -> FileResult:
     """Processa um CSV. O resultado é ``skipped``, ``rejected`` ou ``summarized``."""
-    summary_key = output_key(SUMMARY_PREFIX, key)
+    bucket, key, etag = target.bucket, target.key, target.etag
+    summary_path = summary_key(key, target.event_time)
     errors_key = output_key(ERRORS_PREFIX, key)
 
-    if etag and _already_processed(s3, output_bucket, summary_key, etag):
+    if etag and _already_processed(s3, output_bucket, summary_path, etag):
         _log("skipped", bucket=bucket, key=key, etag=etag, reason="ja processado")
         return FileResult("skipped")
 
@@ -143,7 +181,7 @@ def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str
 
     summary = {"source": source, **summarize(valid, rows_invalid=len(invalid))}
     # O resumo é gravado por último: ele é o marcador de "concluído" da idempotência.
-    _put_json(s3, output_bucket, summary_key, summary, metadata={ETAG_METADATA: etag})
+    _put_json(s3, output_bucket, summary_path, summary, metadata={ETAG_METADATA: etag})
     _log("summarized", **source, rows_valid=len(valid), rows_invalid=len(invalid))
     return FileResult("summarized", rows_valid=len(valid), rows_invalid=len(invalid))
 
@@ -175,8 +213,13 @@ def process_message(
             key = unquote_plus(record["s3"]["object"]["key"])
         except (KeyError, TypeError) as exc:
             raise MalformedMessageError(f"registro S3 incompleto: {exc!r}") from exc
-        etag = record["s3"]["object"].get("eTag", "")
-        result = process_object(s3, bucket, key, etag, output_bucket)
+        target = S3Object(
+            bucket=bucket,
+            key=key,
+            etag=record["s3"]["object"].get("eTag", ""),
+            event_time=record.get("eventTime"),
+        )
+        result = process_object(s3, target, output_bucket)
         metrics.file_result(
             result.outcome,
             rows_valid=result.rows_valid,
