@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote_plus
 
@@ -18,6 +19,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from event_pipeline import jsonlog
+from event_pipeline.metrics import MetricsEmitter
 from event_pipeline.parser import HeaderError, parse_csv
 from event_pipeline.rules import Measurement, RowError, validate_row
 from event_pipeline.summary import summarize
@@ -33,6 +35,15 @@ ETAG_METADATA = "source-etag"
 
 class MalformedMessageError(ValueError):
     """O corpo da mensagem não é uma notificação S3 válida."""
+
+
+@dataclass(frozen=True)
+class FileResult:
+    """Resultado do processamento de um arquivo (vira métrica EMF, ADR 0007)."""
+
+    outcome: str  # skipped | rejected | summarized
+    rows_valid: int = 0
+    rows_invalid: int = 0
 
 
 def _log(event: str, **fields: Any) -> None:
@@ -87,14 +98,14 @@ def _already_processed(s3: Any, bucket: str, key: str, etag: str) -> bool:
     return head.get("Metadata", {}).get(ETAG_METADATA) == etag
 
 
-def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str) -> str:
-    """Processa um CSV. Retorna ``skipped``, ``rejected`` ou ``summarized``."""
+def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str) -> FileResult:
+    """Processa um CSV. O resultado é ``skipped``, ``rejected`` ou ``summarized``."""
     summary_key = output_key(SUMMARY_PREFIX, key)
     errors_key = output_key(ERRORS_PREFIX, key)
 
     if etag and _already_processed(s3, output_bucket, summary_key, etag):
         _log("skipped", bucket=bucket, key=key, etag=etag, reason="ja processado")
-        return "skipped"
+        return FileResult("skipped")
 
     obj = s3.get_object(Bucket=bucket, Key=key)
     etag = etag or obj.get("ETag", "").strip('"')
@@ -114,7 +125,7 @@ def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str
         report = {"source": source, "header_error": header_error, "errors": []}
         _put_json(s3, output_bucket, errors_key, report)
         _log("rejected", **source, reason=header_error)
-        return "rejected"
+        return FileResult("rejected")
 
     results = [validate_row(row) for row in rows]
     valid = [r for r in results if isinstance(r, Measurement)]
@@ -134,7 +145,7 @@ def process_object(s3: Any, bucket: str, key: str, etag: str, output_bucket: str
     # O resumo é gravado por último: ele é o marcador de "concluído" da idempotência.
     _put_json(s3, output_bucket, summary_key, summary, metadata={ETAG_METADATA: etag})
     _log("summarized", **source, rows_valid=len(valid), rows_invalid=len(invalid))
-    return "summarized"
+    return FileResult("summarized", rows_valid=len(valid), rows_invalid=len(invalid))
 
 
 def _s3_records(body: str) -> list[dict]:
@@ -152,8 +163,12 @@ def _s3_records(body: str) -> list[dict]:
     return records
 
 
-def process_message(body: str, s3: Any, output_bucket: str) -> list[str]:
-    outcomes = []
+def process_message(
+    body: str, s3: Any, output_bucket: str, metrics: MetricsEmitter | None = None
+) -> list[FileResult]:
+    """Processa os registros S3 da mensagem e emite uma métrica por arquivo concluído."""
+    metrics = metrics or MetricsEmitter.from_env()
+    results = []
     for record in _s3_records(body):
         try:
             bucket = record["s3"]["bucket"]["name"]
@@ -161,19 +176,31 @@ def process_message(body: str, s3: Any, output_bucket: str) -> list[str]:
         except (KeyError, TypeError) as exc:
             raise MalformedMessageError(f"registro S3 incompleto: {exc!r}") from exc
         etag = record["s3"]["object"].get("eTag", "")
-        outcomes.append(process_object(s3, bucket, key, etag, output_bucket))
-    return outcomes
+        result = process_object(s3, bucket, key, etag, output_bucket)
+        metrics.file_result(
+            result.outcome,
+            rows_valid=result.rows_valid,
+            rows_invalid=result.rows_invalid,
+            correlation_id=jsonlog.current_correlation_id(),
+            bucket=bucket,
+            key=key,
+        )
+        results.append(result)
+    return results
 
 
-def handle_batch(event: dict, s3: Any, output_bucket: str) -> dict:
+def handle_batch(
+    event: dict, s3: Any, output_bucket: str, metrics: MetricsEmitter | None = None
+) -> dict:
     """Processa cada mensagem isoladamente e devolve *partial batch response*."""
+    metrics = metrics or MetricsEmitter.from_env()
     failures = []
     for message in event.get("Records", []):
         message_id = message.get("messageId")
         with jsonlog.correlation_scope(correlation_id_for(message)):
             _log("received", messageId=message_id)
             try:
-                process_message(message.get("body", ""), s3, output_bucket)
+                process_message(message.get("body", ""), s3, output_bucket, metrics)
             except Exception as exc:  # noqa: BLE001 - qualquer falha deve ir para retentativa
                 jsonlog.log_event(
                     logger,

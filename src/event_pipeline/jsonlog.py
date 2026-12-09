@@ -40,6 +40,11 @@ def request_scope(aws_request_id: str | None) -> Any:
     return _scope(_request_id, aws_request_id)
 
 
+def current_correlation_id() -> str | None:
+    """Correlation id do escopo atual (``None`` fora de ``correlation_scope``)."""
+    return _correlation_id.get()
+
+
 class JsonFormatter(logging.Formatter):
     """Formata cada registro como um objeto JSON numa única linha."""
 
