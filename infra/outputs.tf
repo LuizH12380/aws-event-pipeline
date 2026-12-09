@@ -37,3 +37,13 @@ output "redrive_operator_policy_arn" {
   description = "Política IAM com as permissões mínimas para o redrive."
   value       = aws_iam_policy.redrive_operator.arn
 }
+
+output "dashboard_name" {
+  description = "Dashboard CloudWatch do pipeline."
+  value       = aws_cloudwatch_dashboard.pipeline.dashboard_name
+}
+
+output "metrics_namespace" {
+  description = "Namespace das métricas customizadas (EMF)."
+  value       = var.metrics_namespace
+}

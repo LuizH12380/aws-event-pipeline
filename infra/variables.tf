@@ -96,3 +96,14 @@ variable "alarm_email" {
     error_message = "alarm_email deve ser vazio ou um endereço de e-mail válido."
   }
 }
+
+variable "metrics_namespace" {
+  description = "Namespace CloudWatch das métricas customizadas (EMF, ADR 0007)."
+  type        = string
+  default     = "AwsEventPipeline"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._/#:-]{1,255}$", var.metrics_namespace)) && !startswith(var.metrics_namespace, "AWS/")
+    error_message = "metrics_namespace deve ter até 255 caracteres válidos e não pode começar com AWS/ (reservado)."
+  }
+}

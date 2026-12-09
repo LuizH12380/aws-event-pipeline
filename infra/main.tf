@@ -203,7 +203,9 @@ resource "aws_lambda_function" "processor" {
 
   environment {
     variables = {
-      OUTPUT_BUCKET = aws_s3_bucket.output.bucket
+      OUTPUT_BUCKET     = aws_s3_bucket.output.bucket
+      METRICS_NAMESPACE = var.metrics_namespace # métricas EMF (ADR 0007)
+      PIPELINE_NAME     = local.name            # dimensão Pipeline
     }
   }
 
