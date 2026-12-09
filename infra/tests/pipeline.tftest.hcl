@@ -293,3 +293,82 @@ run "politica_de_operador_de_redrive_e_minima" {
     error_message = "O operador precisa de sqs:StartMessageMoveTask."
   }
 }
+
+# ------------------------------------- métricas EMF e dashboard (ADRs 0007 e 0008)
+
+run "lambda_recebe_namespace_e_pipeline_das_metricas" {
+  command = apply
+
+  assert {
+    condition     = aws_lambda_function.processor.environment[0].variables.METRICS_NAMESPACE == "AwsEventPipeline"
+    error_message = "A Lambda deve receber METRICS_NAMESPACE (padrão AwsEventPipeline)."
+  }
+
+  assert {
+    condition     = aws_lambda_function.processor.environment[0].variables.PIPELINE_NAME == "aws-event-pipeline-dev"
+    error_message = "A dimensão Pipeline deve ser <projeto>-<env>."
+  }
+}
+
+run "namespace_das_metricas_e_configuravel_e_validado" {
+  command = plan
+
+  variables {
+    metrics_namespace = "AWS/Lambda"
+  }
+
+  expect_failures = [var.metrics_namespace]
+}
+
+run "metricas_emf_nao_exigem_permissao_do_cloudwatch" {
+  command = apply
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.lambda.policy).Statement : [
+        for a in s.Action : !startswith(a, "cloudwatch:")
+      ]
+    ]))
+    error_message = "EMF usa os logs: a Lambda não deve ter ações cloudwatch:* (ADR 0007)."
+  }
+}
+
+run "dashboard_mostra_metricas_do_pipeline_lambda_e_filas" {
+  command = apply
+
+  assert {
+    condition     = aws_cloudwatch_dashboard.pipeline.dashboard_name == "aws-event-pipeline-dev"
+    error_message = "O dashboard deve se chamar <projeto>-<env>."
+  }
+
+  assert {
+    condition = alltrue([
+      for name in ["RowsValid", "RowsInvalid", "FilesProcessed", "FilesRejected", "FilesSkipped"] :
+      contains(flatten([
+        for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets :
+        flatten(try(w.properties.metrics, []))
+      ]), name)
+    ])
+    error_message = "O dashboard deve mostrar as cinco métricas customizadas."
+  }
+
+  assert {
+    condition = alltrue([
+      for item in ["AwsEventPipeline", "aws-event-pipeline-dev", "AWS/Lambda", "Errors", "Duration", "Invocations", "AWS/SQS", aws_lambda_function.processor.function_name, aws_sqs_queue.events.name, aws_sqs_queue.dlq.name] :
+      contains(flatten([
+        for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets :
+        flatten(try(w.properties.metrics, []))
+      ]), item)
+    ])
+    error_message = "O dashboard deve referenciar o namespace, a dimensão Pipeline, a Lambda e as duas filas."
+  }
+
+  assert {
+    condition = alltrue([
+      for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets :
+      w.properties.region == "us-east-1"
+      if w.type == "metric"
+    ])
+    error_message = "Os widgets de métrica devem usar a região do provider."
+  }
+}
