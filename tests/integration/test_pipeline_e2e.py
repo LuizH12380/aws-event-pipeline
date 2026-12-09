@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
-from botocore.exceptions import ClientError
 
-from .conftest import wait_until
+from .conftest import find_summary, wait_until
 
 pytestmark = pytest.mark.integration
 
@@ -32,10 +32,12 @@ def run_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def test_csv_valido_vira_resumo_no_bucket_de_saida(stack, s3, wait_for_json, run_id):
+def test_csv_valido_vira_resumo_particionado_por_data(stack, s3, wait_for_summary, run_id):
     s3.put_object(Bucket=stack["input_bucket"], Key=f"incoming/{run_id}/ok.csv", Body=VALID_CSV)
 
-    summary = wait_for_json(stack["output_bucket"], f"summaries/{run_id}/ok.json")
+    key, summary = wait_for_summary(stack["output_bucket"], f"{run_id}/ok")
+
+    assert re.fullmatch(rf"summaries/\d{{4}}/\d{{2}}/\d{{2}}/{run_id}/ok\.json", key)
 
     assert summary["source"]["key"] == f"incoming/{run_id}/ok.csv"
     assert summary["rows_valid"] == 4
@@ -44,11 +46,13 @@ def test_csv_valido_vira_resumo_no_bucket_de_saida(stack, s3, wait_for_json, run
     assert summary["hosts"]["192.0.2.10"]["count"] == 1
 
 
-def test_linhas_invalidas_vao_para_relatorio_de_erros(stack, s3, wait_for_json, run_id):
+def test_linhas_invalidas_vao_para_relatorio_de_erros(
+    stack, s3, wait_for_json, wait_for_summary, run_id
+):
     s3.put_object(Bucket=stack["input_bucket"], Key=f"incoming/{run_id}/mix.csv", Body=MIXED_CSV)
 
     report = wait_for_json(stack["output_bucket"], f"errors/{run_id}/mix.json")
-    summary = wait_for_json(stack["output_bucket"], f"summaries/{run_id}/mix.json")
+    _, summary = wait_for_summary(stack["output_bucket"], f"{run_id}/mix")
 
     assert [e["line"] for e in report["errors"]] == [3]
     assert summary["rows_valid"] == 2
@@ -63,18 +67,16 @@ def test_cabecalho_invalido_gera_so_relatorio(stack, s3, wait_for_json, run_id):
     report = wait_for_json(stack["output_bucket"], f"errors/{run_id}/ruim.json")
 
     assert report["header_error"].startswith("cabecalho invalido")
-    with pytest.raises(ClientError):
-        s3.head_object(Bucket=stack["output_bucket"], Key=f"summaries/{run_id}/ruim.json")
+    assert find_summary(s3, stack["output_bucket"], f"{run_id}/ruim") is None
 
 
-def test_arquivo_fora_do_filtro_nao_e_processado(stack, s3, wait_for_json, run_id):
+def test_arquivo_fora_do_filtro_nao_e_processado(stack, s3, wait_for_summary, run_id):
     s3.put_object(Bucket=stack["input_bucket"], Key=f"outros/{run_id}/x.csv", Body=VALID_CSV)
     s3.put_object(Bucket=stack["input_bucket"], Key=f"incoming/{run_id}/marco.csv", Body=VALID_CSV)
 
     # Quando o arquivo dentro do filtro já foi processado, o de fora teria tido tempo também.
-    wait_for_json(stack["output_bucket"], f"summaries/{run_id}/marco.json")
-    listed = s3.list_objects_v2(Bucket=stack["output_bucket"], Prefix=f"summaries/outros/{run_id}")
-    assert listed.get("KeyCount", 0) == 0
+    wait_for_summary(stack["output_bucket"], f"{run_id}/marco")
+    assert find_summary(s3, stack["output_bucket"], f"outros/{run_id}/x") is None
 
 
 def test_mensagem_que_sempre_falha_vai_para_a_dlq(stack, sqs, run_id):

@@ -11,7 +11,7 @@ from botocore.exceptions import ClientError
 
 from event_pipeline import redrive
 
-from .conftest import wait_until
+from .conftest import find_summary, wait_until
 
 pytestmark = pytest.mark.integration
 
@@ -120,7 +120,7 @@ def test_mensagem_na_dlq_dispara_alarme_e_notifica_o_sns(
 
 @pytest.mark.parametrize("strategy", ["move-task", "manual"])
 def test_redrive_reprocessa_a_mensagem_depois_de_corrigido_o_problema(
-    stack, s3, sqs, logs, wait_for_json, strategy
+    stack, s3, sqs, logs, wait_for_summary, strategy
 ):
     run_id = uuid.uuid4().hex[:8]
     # Sufixo .CSV maiúsculo: o filtro da notificação (.csv) diferencia maiúsculas,
@@ -138,8 +138,7 @@ def test_redrive_reprocessa_a_mensagem_depois_de_corrigido_o_problema(
     # 2. Corrige a causa: o objeto é restaurado. Nada é processado ainda.
     s3.put_object(Bucket=stack["input_bucket"], Key=key, Body=CSV)
     time.sleep(5)
-    with pytest.raises(ClientError):
-        s3.head_object(Bucket=stack["output_bucket"], Key=f"summaries/{run_id}/reprocessar.json")
+    assert find_summary(s3, stack["output_bucket"], f"{run_id}/reprocessar") is None
 
     # 3. Simulação e redrive.
     dry = redrive.redrive(
@@ -152,7 +151,8 @@ def test_redrive_reprocessa_a_mensagem_depois_de_corrigido_o_problema(
     assert result.moved >= 1
     assert result.failed == 0
 
-    summary = wait_for_json(stack["output_bucket"], f"summaries/{run_id}/reprocessar.json")
+    # Notificação sem eventTime: partição da data do processamento (ADR 0008).
+    _, summary = wait_for_summary(stack["output_bucket"], f"{run_id}/reprocessar")
     assert summary["rows_valid"] == 2
     assert summary["hosts"]["web-01.example.com"]["avg_ms"] == 20.0
     wait_until(lambda: visible(sqs, stack["dlq_url"]) == 0, 30, "DLQ vazia")

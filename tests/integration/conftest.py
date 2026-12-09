@@ -12,6 +12,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -109,5 +110,38 @@ def wait_for_json(s3: Any) -> Callable[[str, str, float], Any]:
             return json.loads(body)
 
         return wait_until(check, timeout, f"s3://{bucket}/{key}")
+
+    return _wait
+
+
+def summary_candidates(name: str) -> list[str]:
+    """Chaves possíveis do resumo de ``incoming/<name>.csv`` (ADR 0008).
+
+    A partição é a data UTC do evento S3; hoje e ontem cobrem um teste que
+    atravessa a meia-noite.
+    """
+    today = datetime.now(UTC)
+    days = [today, today - timedelta(days=1)]
+    return [f"summaries/{day:%Y/%m/%d}/{name}.json" for day in days]
+
+
+def find_summary(s3: Any, bucket: str, name: str) -> tuple[str, Any] | None:
+    for key in summary_candidates(name):
+        try:
+            body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+        except ClientError:
+            continue
+        return key, json.loads(body)
+    return None
+
+
+@pytest.fixture
+def wait_for_summary(s3: Any) -> Callable[[str, str, float], tuple[str, Any]]:
+    """Espera o resumo particionado de ``incoming/<name>.csv``; devolve (chave, JSON)."""
+
+    def _wait(bucket: str, name: str, timeout: float = 120) -> tuple[str, Any]:
+        return wait_until(
+            lambda: find_summary(s3, bucket, name), timeout, f"resumo particionado de {name}"
+        )
 
     return _wait
